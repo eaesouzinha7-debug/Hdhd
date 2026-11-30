@@ -1,0 +1,445 @@
+# Arquivo ÚNICO.  Caminho no GitHub:  .github/workflows/airmovie_plus.yml
+# Depois de salvar: aba Actions > airmovie_plus > Run workflow.
+
+name: airmovie_plus
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Criar AirMoviePlus.m
+        run: |
+          cat > AirMoviePlus.m <<'AM_EOF'
+          // AirMoviePlus.m (Hybrid Player: AirMovie Audio + StreamFlix 4K Video)
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <QuartzCore/QuartzCore.h>
+          #import <WebKit/WebKit.h>
+          #import <AVFoundation/AVFoundation.h>
+          #import <MediaPlayer/MediaPlayer.h>
+          #import <CoreMedia/CoreMedia.h>
+          #import <objc/runtime.h>
+          #import <objc/message.h>
+
+          // --- DECLARAÇÃO DA CLASSE (Para evitar erro de compilação) ---
+          @interface AMHandler : NSObject
+          + (instancetype)shared;
+          - (void)closeWebView;
+          - (void)toggleFullScreen;
+          - (void)toggleAudioSync;
+          - (void)offsetMinus;
+          - (void)offsetPlus;
+          - (void)seekBack;
+          - (void)seekFwd;
+          - (void)openStreamFlix;
+          @end
+
+          static __weak id gPlayer = nil;
+          static __weak id gIJK = nil;
+          static BOOL gSwitching = NO;
+          static UIButton *gBackBtn = nil;
+          static UIButton *gFwdBtn = nil;
+          static UIButton *gStreamFlixBtn = nil;
+          static const void *kWindowKey = &kWindowKey;
+
+          // Variáveis do Sistema Híbrido
+          static UIWindow *gWebWindow = nil;
+          static WKWebView *gWebView = nil;
+          static NSTimer *gSyncTimer = nil;
+          static NSString *gCapturedTitle = nil;
+          static double gTimeOffset = 0.0;
+          static BOOL gWebVideoMuted = YES; 
+
+          #pragma mark - Helpers e Janelas
+
+          static NSArray<UIWindow *> *AMAllWindows(void) {
+              NSMutableArray<UIWindow *> *out = [NSMutableArray array];
+              UIApplication *app = [UIApplication sharedApplication];
+              if (!app) return out;
+              if (@available(iOS 13.0, *)) {
+                  for (UIScene *sc in app.connectedScenes) {
+                      if ([sc isKindOfClass:[UIWindowScene class]]) [out addObjectsFromArray:((UIWindowScene *)sc).windows];
+                  }
+              }
+              if (out.count == 0) [out addObjectsFromArray:app.windows];
+              return out;
+          }
+
+          static UIWindow *AMTopWindow(void) {
+              UIWindow *top = nil;
+              for (UIWindow *w in AMAllWindows()) {
+                  if (w.isKeyWindow) return w;
+                  top = w;
+              }
+              return top;
+          }
+
+          static UIView *AMPlayerView(id player) {
+              SEL s = NSSelectorFromString(@"view");
+              if (player && [player respondsToSelector:s]) {
+                  id v = ((id (*)(id, SEL))objc_msgSend)(player, s);
+                  if ([v isKindOfClass:[UIView class]]) return v;
+              }
+              return nil;
+          }
+
+          #pragma mark - Hook Genérico
+
+          static BOOL AMHook(Class cls, SEL sel, IMP imp, IMP *orig) {
+              Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+              if (m && imp && orig) {
+                  BOOL inherited = NO;
+                  Class sup = class_getSuperclass(cls);
+                  if (sup) {
+                      Method sm = class_getInstanceMethod(sup, sel);
+                      if (sm && method_getImplementation(sm) == method_getImplementation(m)) inherited = YES;
+                  }
+                  if (!inherited) {
+                      *orig = method_setImplementation(m, imp);
+                      return (*orig != NULL);
+                  }
+              }
+              return NO;
+          }
+
+          #pragma mark - Áudio e Sincronização
+
+          static void AMSetupAudioSession(void) {
+              @try {
+                  AVAudioSession *session = [AVAudioSession sharedInstance];
+                  [session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeMoviePlayback options:AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDuckOthers error:nil];
+                  [session setActive:YES error:nil];
+              } @catch (NSException *e) {}
+          }
+
+          static NSString *AMCaptureTitle(UIView *view) {
+              if (!view) return nil;
+              if ([view isKindOfClass:[UILabel class]]) {
+                  UILabel *l = (UILabel *)view;
+                  NSString *text = l.text;
+                  if (text.length > 3 && ![text.lowercaseString containsString:@"play"] && ![text.lowercaseString containsString:@"epis"]) {
+                      return text;
+                  }
+              }
+              for (UIView *sub in view.subviews) {
+                  NSString *t = AMCaptureTitle(sub);
+                  if (t) return t;
+              }
+              return nil;
+          }
+
+          static void AMStartSyncTimer(void) {
+              [gSyncTimer invalidate];
+              gSyncTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+                  if (!gWebView || !gPlayer) return;
+                  @try {
+                      SEL ct = NSSelectorFromString(@"currentTime");
+                      SEL isPlay = NSSelectorFromString(@"isPlaying");
+                      if (![gPlayer respondsToSelector:ct]) return;
+                      
+                      double cur = ((double (*)(id, SEL))objc_msgSend)(gPlayer, ct);
+                      BOOL playing = [gPlayer respondsToSelector:isPlay] ? ((BOOL (*)(id, SEL))objc_msgSend)(gPlayer, isPlay) : YES;
+                      
+                      double targetTime = cur + gTimeOffset;
+                      
+                      NSString *js = [NSString stringWithFormat:
+                          @"var v = document.querySelector('video');"
+                          @"if(v){"
+                          @"  v.muted = %@;"
+                          @"  if(Math.abs(v.currentTime - %f) > 0.5){ v.currentTime = %f; }"
+                          @"  if(%@ && v.paused){ v.play(); }"
+                          @"  if(!%@ && !v.paused){ v.pause(); }"
+                          @"}", 
+                          gWebVideoMuted ? @"true" : @"false", 
+                          targetTime, targetTime,
+                          playing ? @"true" : @"false",
+                          playing ? @"true" : @"false"
+                      ];
+                      [gWebView evaluateJavaScript:js completionHandler:nil];
+                  } @catch (NSException *e) {}
+              }];
+          }
+
+          #pragma mark - Interface da Janela Flutuante
+
+          static void AMOpenStreamFlixWindow(void) {
+              if (gWebWindow) { gWebWindow.hidden = NO; return; }
+              
+              @try {
+                  gCapturedTitle = AMCaptureTitle(AMTopWindow());
+                  if (!gCapturedTitle) gCapturedTitle = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo[MPMediaItemPropertyTitle];
+                  if (!gCapturedTitle) gCapturedTitle = @"";
+                  NSLog(@"[AirMovie Hybrid] Título capturado: %@", gCapturedTitle);
+
+                  UIWindow *mainWindow = AMTopWindow();
+                  gWebWindow = [[UIWindow alloc] initWithFrame:mainWindow.bounds];
+                  gWebWindow.windowLevel = UIWindowLevelAlert + 1;
+                  gWebWindow.backgroundColor = [UIColor blackColor];
+
+                  UIViewController *vc = [UIViewController new];
+                  gWebWindow.rootViewController = vc;
+
+                  WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+                  config.allowsInlineMediaPlayback = YES;
+                  config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+                  gWebView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 50, vc.view.bounds.size.width, vc.view.bounds.size.height - 100) configuration:config];
+                  gWebView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                  
+                  NSString *jsSearch = [NSString stringWithFormat:
+                      @"setTimeout(function(){"
+                      @"  var input = document.querySelector('input[type=\"search\"], input[type=\"text\"]');"
+                      @"  if(input){"
+                      @"    input.value = '%@';"
+                      @"    input.dispatchEvent(new Event('input', {bubbles:true}));"
+                      @"    input.dispatchEvent(new KeyboardEvent('keydown', {'key':'Enter'}));"
+                      @"    setTimeout(function(){ var a = document.querySelector('a'); if(a) a.click(); }, 2000);"
+                      @"  }"
+                      @"}, 3000);", gCapturedTitle];
+                  
+                  WKUserScript *script = [[WKUserScript alloc] initWithSource:jsSearch injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES];
+                  [config.userContentController addUserScript:script];
+
+                  [gWebView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://watch.streamflix.one"]]];
+                  [vc.view addSubview:gWebView];
+
+                  UIView *topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, vc.view.bounds.size.width, 50)];
+                  topBar.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.8];
+                  topBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+                  [vc.view addSubview:topBar];
+
+                  UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  closeBtn.frame = CGRectMake(10, 10, 60, 30);
+                  [closeBtn setTitle:@"Fechar" forState:UIControlStateNormal];
+                  closeBtn.backgroundColor = [UIColor redColor];
+                  closeBtn.layer.cornerRadius = 5;
+                  [closeBtn addTarget:[AMHandler shared] action:@selector(closeWebView) forControlEvents:UIControlEventTouchUpInside];
+                  [topBar addSubview:closeBtn];
+
+                  UIButton *fsBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  fsBtn.frame = CGRectMake(80, 10, 80, 30);
+                  [fsBtn setTitle:@"Tela Cheia" forState:UIControlStateNormal];
+                  fsBtn.backgroundColor = [UIColor darkGrayColor];
+                  fsBtn.layer.cornerRadius = 5;
+                  [fsBtn addTarget:[AMHandler shared] action:@selector(toggleFullScreen) forControlEvents:UIControlEventTouchUpInside];
+                  [topBar addSubview:fsBtn];
+
+                  UIView *bottomBar = [[UIView alloc] initWithFrame:CGRectMake(0, vc.view.bounds.size.height - 50, vc.view.bounds.size.width, 50)];
+                  bottomBar.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.8];
+                  bottomBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+                  [vc.view addSubview:bottomBar];
+
+                  UIButton *syncBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  syncBtn.frame = CGRectMake(10, 10, 140, 30);
+                  [syncBtn setTitle:@"🔊 Sincronizar Áudio PT" forState:UIControlStateNormal];
+                  syncBtn.backgroundColor = [UIColor systemBlueColor];
+                  syncBtn.layer.cornerRadius = 5;
+                  [syncBtn addTarget:[AMHandler shared] action:@selector(toggleAudioSync) forControlEvents:UIControlEventTouchUpInside];
+                  [bottomBar addSubview:syncBtn];
+
+                  UIButton *minusBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  minusBtn.frame = CGRectMake(160, 10, 50, 30);
+                  [minusBtn setTitle:@"-0.5s" forState:UIControlStateNormal];
+                  minusBtn.backgroundColor = [UIColor darkGrayColor];
+                  minusBtn.layer.cornerRadius = 5;
+                  [minusBtn addTarget:[AMHandler shared] action:@selector(offsetMinus) forControlEvents:UIControlEventTouchUpInside];
+                  [bottomBar addSubview:minusBtn];
+
+                  UIButton *plusBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                  plusBtn.frame = CGRectMake(220, 10, 50, 30);
+                  [plusBtn setTitle:@"+0.5s" forState:UIControlStateNormal];
+                  plusBtn.backgroundColor = [UIColor darkGrayColor];
+                  plusBtn.layer.cornerRadius = 5;
+                  [plusBtn addTarget:[AMHandler shared] action:@selector(offsetPlus) forControlEvents:UIControlEventTouchUpInside];
+                  [bottomBar addSubview:plusBtn];
+
+                  [gWebWindow makeKeyAndVisible];
+                  AMStartSyncTimer();
+              } @catch (NSException *e) {
+                  NSLog(@"[AirMovie Hybrid] Erro ao abrir: %@", e);
+              }
+          }
+
+          #pragma mark - Implementação AMHandler
+
+          @implementation AMHandler
+          + (instancetype)shared { static AMHandler *s; static dispatch_once_t once; dispatch_once(&once, ^{ s = [AMHandler new]; }); return s; }
+
+          - (void)closeWebView {
+              [gSyncTimer invalidate]; gSyncTimer = nil;
+              if (gWebWindow) { gWebWindow.hidden = YES; gWebWindow = nil; gWebView = nil; }
+              [AMTopWindow() makeKeyAndVisible];
+          }
+
+          - (void)toggleFullScreen {
+              if (!gWebWindow) return;
+              if (gWebWindow.frame.size.height == AMTopWindow().bounds.size.height) {
+                  gWebWindow.frame = AMTopWindow().bounds;
+              } else {
+                  gWebWindow.frame = [UIScreen mainScreen].bounds;
+              }
+          }
+
+          - (void)toggleAudioSync {
+              gWebVideoMuted = !gWebVideoMuted;
+              if (gPlayer) {
+                  SEL muteSel = NSSelectorFromString(@"setMuted:");
+                  if ([gPlayer respondsToSelector:muteSel]) {
+                      ((void (*)(id, SEL, BOOL))objc_msgSend)(gPlayer, muteSel, NO); 
+                  }
+              }
+          }
+
+          - (void)offsetMinus { gTimeOffset -= 0.5; }
+          - (void)offsetPlus { gTimeOffset += 0.5; }
+
+          - (void)seekBack {
+              id p = gPlayer; SEL ct = NSSelectorFromString(@"currentTime"); SEL sk = NSSelectorFromString(@"seekToTime:completionHandler:");
+              if (p && [p respondsToSelector:ct] && [p respondsToSelector:sk]) {
+                  double cur = ((double (*)(id, SEL))objc_msgSend)(p, ct);
+                  double target = MAX(0, cur - 10.0);
+                  ((void (*)(id, SEL, double, id))objc_msgSend)(p, sk, target, nil);
+              }
+          }
+
+          - (void)seekFwd {
+              id p = gPlayer; SEL ct = NSSelectorFromString(@"currentTime"); SEL sk = NSSelectorFromString(@"seekToTime:completionHandler:");
+              if (p && [p respondsToSelector:ct] && [p respondsToSelector:sk]) {
+                  double cur = ((double (*)(id, SEL))objc_msgSend)(p, ct);
+                  ((void (*)(id, SEL, double, id))objc_msgSend)(p, sk, cur + 10.0, nil);
+              }
+          }
+
+          - (void)openStreamFlix {
+              AMOpenStreamFlixWindow();
+          }
+          @end
+
+          #pragma mark - Hooks do AirMovie
+
+          static IMP s_origIJKInitStr = NULL;
+
+          static void AMSetPlayerInt(id opts, NSString *key, int64_t v) {
+              SEL s = NSSelectorFromString(@"setPlayerOptionIntValue:forKey:");
+              if ([opts respondsToSelector:s]) ((void (*)(id, SEL, int64_t, id))objc_msgSend)(opts, s, v, key);
+          }
+
+          static void AMTuneIJK(id opts) {
+              if (!opts) return;
+              @try {
+                  AMSetPlayerInt(opts, @"videotoolbox", 1);
+                  AMSetPlayerInt(opts, @"max-buffer-size", 32 * 1024 * 1024);
+              } @catch (NSException *e) {}
+          }
+
+          static id AMIJKInitStr(id me, SEL sel, id url, id opts) {
+              AMTuneIJK(opts);
+              id r = ((id (*)(id, SEL, id, id))s_origIJKInitStr)(me, sel, url, opts);
+              if (r) gIJK = r;
+              return r;
+          }
+
+          static void AMInstallIJKHooks(void) {
+              Class c = NSClassFromString(@"IJKFFMoviePlayerController");
+              if (!c) return;
+              AMHook(c, NSSelectorFromString(@"initWithContentURLString:withOptions:"), (IMP)AMIJKInitStr, &s_origIJKInitStr);
+          }
+
+          static IMP s_origSetURLAsset = NULL;
+
+          static void AMSetURLAsset(id player, SEL sel, id asset) {
+              if (player) gPlayer = player;
+              ((void (*)(id, SEL, id))s_origSetURLAsset)(player, sel, asset);
+          }
+
+          static void AMInstallQualityHooks(void) {
+              Class c = NSClassFromString(@"OSBaseVideoPlayer");
+              if (!c) return;
+              AMHook(c, NSSelectorFromString(@"setURLAsset:"), (IMP)AMSetURLAsset, &s_origSetURLAsset);
+          }
+
+          #pragma mark - Botões Base (10s, StreamFlix)
+
+          static void AMUpdateControls(void) {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  id player = gPlayer; UIView *pv = AMPlayerView(player);
+                  BOOL base = (player != nil && pv != nil);
+                  UIWindow *container = AMTopWindow();
+                  if (!container) container = pv.window;
+
+                  if (base && container) {
+                      if (!gBackBtn) {
+                          gBackBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                          gBackBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.4];
+                          gBackBtn.layer.cornerRadius = 30.0; gBackBtn.layer.masksToBounds = YES;
+                          gBackBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+                          [gBackBtn setTitle:@"↺ 10" forState:UIControlStateNormal];
+                          [gBackBtn addTarget:[AMHandler shared] action:@selector(seekBack) forControlEvents:UIControlEventTouchUpInside];
+                      }
+                      if (!gFwdBtn) {
+                          gFwdBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                          gFwdBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.4];
+                          gFwdBtn.layer.cornerRadius = 30.0; gFwdBtn.layer.masksToBounds = YES;
+                          gFwdBtn.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+                          [gFwdBtn setTitle:@"10 ↻" forState:UIControlStateNormal];
+                          [gFwdBtn addTarget:[AMHandler shared] action:@selector(seekFwd) forControlEvents:UIControlEventTouchUpInside];
+                      }
+                      if (!gStreamFlixBtn) {
+                          gStreamFlixBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+                          gStreamFlixBtn.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.7];
+                          gStreamFlixBtn.layer.cornerRadius = 15.0; gStreamFlixBtn.layer.masksToBounds = YES;
+                          gStreamFlixBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+                          [gStreamFlixBtn setTitleColor:[UIColor yellowColor] forState:UIControlStateNormal];
+                          [gStreamFlixBtn setTitle:@"🔴 StreamFlix 4K" forState:UIControlStateNormal];
+                          [gStreamFlixBtn addTarget:[AMHandler shared] action:@selector(openStreamFlix) forControlEvents:UIControlEventTouchUpInside];
+                      }
+                      
+                      if (gBackBtn.superview != container) [container addSubview:gBackBtn];
+                      if (gFwdBtn.superview != container) [container addSubview:gFwdBtn];
+                      if (gStreamFlixBtn.superview != container) [container addSubview:gStreamFlixBtn];
+                      
+                      [container bringSubviewToFront:gBackBtn];
+                      [container bringSubviewToFront:gFwdBtn];
+                      [container bringSubviewToFront:gStreamFlixBtn];
+
+                      CGFloat h = 60.0, w = 60.0; CGFloat y = (container.bounds.size.height - h) / 2.0;
+                      gBackBtn.frame = CGRectMake(20.0, y, w, h);
+                      gFwdBtn.frame = CGRectMake(container.bounds.size.width - w - 20.0, y, w, h);
+                      
+                      CGFloat sfw = 130.0, sfh = 30.0;
+                      CGFloat sfx = container.bounds.size.width - sfw - 14.0 - container.safeAreaInsets.right;
+                      gStreamFlixBtn.frame = CGRectMake(sfx, 80, sfw, sfh);
+                  }
+              });
+          }
+
+          #pragma mark - Inicialização
+
+          __attribute__((constructor))
+          static void AMInit(void) {
+              static BOOL done = NO; if (done) return; done = YES;
+              AMSetupAudioSession();
+              AMInstallIJKHooks();
+              AMInstallQualityHooks();
+              
+              [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { 
+                  AMUpdateControls(); 
+              }];
+          }
+          AM_EOF
+
+      - name: Compilar AirMoviePlus.dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
+            -miphoneos-version-min=12.0 -Wno-deprecated-declarations \
+            -framework Foundation -framework CoreGraphics -framework UIKit \
+            -framework QuartzCore -framework WebKit -framework AVFoundation \
+            -framework MediaPlayer -framework CoreMedia \
+            -install_name @rpath/AirMoviePlus.dylib \
+            -o AirMoviePlus.dylib AirMoviePlus.m
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirMoviePlus
+          path: AirMoviePlus.dylib
